@@ -1,258 +1,171 @@
 package command_test
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	gloo "github.com/gloo-foo/framework"
-	"github.com/gloo-foo/testable"
-	"github.com/spf13/afero"
+	"github.com/gloo-foo/framework/patterns"
 
 	command "github.com/gloo-foo/cmd-diff"
 )
 
-// diff compares two inputs position by position (line N of input1 vs line N of
-// input2). The default output is ed-style:
-//   - `< line`  for an input1-only line at a differing position
-//   - `> line`  for an input2-only line at a differing position
-//
-// The -u (DiffUnified) output is a unified diff: `--- a` / `+++ b` headers, a
-// single `@@ -1,N +1,M @@` hunk, and `-`/`+`/' ' body rows. These tests assert
-// the exact bytes diff emits, including the no-output case for identical inputs.
-
-func input2(ss ...string) command.DiffInput {
-	in := make(command.DiffInput, len(ss))
-	for i, s := range ss {
-		in[i] = []byte(s)
+// linesOf returns the lines of text, which are separated by spaces.
+func linesOf(text string) gloo.Source[[]byte] {
+	words := strings.Fields(text)
+	lines := make([][]byte, len(words))
+	for i, word := range words {
+		lines[i] = []byte(word)
 	}
-	return in
+	return gloo.SliceSource(lines)
 }
 
-func assertLines(t *testing.T, got, want []string) {
-	t.Helper()
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %q, want %q", got, want)
+func TestDiff(t *testing.T) {
+	unified := []command.Option{command.DiffUnified}
+	const ten = "1 2 3 4 5 6 7 8 9 10"
+	tests := []struct {
+		name, first, second string
+		options             []command.Option
+		want                []string
+	}{
+		{name: "D1 equal", first: "a b", second: "a b"},
+		{name: "D1 equal, unified", first: "a b", second: "a b", options: unified},
+		{name: "D1 no lines"},
+		{name: "D1 an inserted line is one change", first: "a b c", second: "x a b c", want: []string{"0a1", "> x"}},
+		{name: "D2 change", first: "a b c", second: "a B c", want: []string{"2c2", "< b", "---", "> B"}},
+		{
+			name: "D2 change of more lines", first: "a b c d", second: "a X Y Z d",
+			want: []string{"2,3c2,4", "< b", "< c", "---", "> X", "> Y", "> Z"},
+		},
+		{name: "D2 delete", first: "a b c d", second: "a d", want: []string{"2,3d1", "< b", "< c"}},
+		{name: "D2 insert after the end", first: "a", second: "a b c", want: []string{"1a2,3", "> b", "> c"}},
+		{name: "D2 delete all", first: "a", want: []string{"1d0", "< a"}},
+		{
+			name:   "D2 two changes",
+			first:  "a b c",
+			second: "X b c d",
+			want:   []string{"1c1", "< a", "---", "> X", "3a4", "> d"},
+		},
+		{
+			name: "D3 context", first: ten, second: "1 2 3 4 X 6 7 8 9 10", options: unified,
+			want: []string{"--- a", "+++ b", "@@ -2,7 +2,7 @@", " 2", " 3", " 4", "-5", "+X", " 6", " 7", " 8"},
+		},
+		{
+			name: "D3 6 equal lines are in one hunk", first: ten, second: "1 X 3 4 5 6 7 8 Y 10", options: unified,
+			want: []string{
+				"--- a", "+++ b", "@@ -1,10 +1,10 @@",
+				" 1", "-2", "+X", " 3", " 4", " 5", " 6", " 7", " 8", "-9", "+Y", " 10",
+			},
+		},
+		{
+			name: "D3 7 equal lines are in two hunks", first: ten, second: "1 X 3 4 5 6 7 8 9", options: unified,
+			want: []string{
+				"--- a", "+++ b",
+				"@@ -1,5 +1,5 @@", " 1", "-2", "+X", " 3", " 4", " 5",
+				"@@ -7,4 +7,3 @@", " 7", " 8", " 9", "-10",
+			},
+		},
+		{
+			name:    "D3 insert into nothing",
+			second:  "a",
+			options: unified,
+			want:    []string{"--- a", "+++ b", "@@ -0,0 +1 @@", "+a"},
+		},
+		{
+			name:    "D3 delete all",
+			first:   "a b",
+			options: unified,
+			want:    []string{"--- a", "+++ b", "@@ -1,2 +0,0 @@", "-a", "-b"},
+		},
+		{
+			name: "the last option counts", first: "a", second: "b",
+			options: []command.Option{command.DiffUnified, command.DiffNoUnified},
+			want:    []string{"1c1", "< a", "---", "> b"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines, err := gloo.From(t.Context(), linesOf(tt.first), command.Diff(linesOf(tt.second), tt.options...)).
+				Collect()
+			var got []string
+			for _, line := range lines {
+				got = append(got, string(line))
+			}
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, %v, want %q", got, err, tt.want)
+			}
+		})
 	}
 }
 
-func TestDiff_IdenticalProducesNoOutput(t *testing.T) {
-	lines, err := testable.TestLines(command.Diff(input2("a", "b", "c")), "a\nb\nc\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{})
-}
+// broken is a source that fails after one line.
+type broken struct{ err error }
 
-func TestDiff_ChangedLine(t *testing.T) {
-	// Line 2 differs; lines 1 and 3 match.
-	lines, err := testable.TestLines(command.Diff(input2("a", "x", "c")), "a\nb\nc\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"< b", "> x"})
-}
-
-func TestDiff_DeletedTrailingLine(t *testing.T) {
-	// input1 is longer: its trailing line has no counterpart in input2.
-	lines, err := testable.TestLines(command.Diff(input2("a")), "a\nb\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"< b"})
-}
-
-func TestDiff_AddedTrailingLine(t *testing.T) {
-	// input2 is longer: its trailing line has no counterpart in input1.
-	lines, err := testable.TestLines(command.Diff(input2("a", "b")), "a\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"> b"})
-}
-
-func TestDiff_UnifiedIdenticalProducesNoOutput(t *testing.T) {
-	lines, err := testable.TestLines(
-		command.Diff(input2("a", "b"), command.DiffUnified),
-		"a\nb\n",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{})
-}
-
-func TestDiff_UnifiedChangedLine(t *testing.T) {
-	lines, err := testable.TestLines(
-		command.Diff(input2("a", "x", "c"), command.DiffUnified),
-		"a\nb\nc\n",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{
-		"--- a",
-		"+++ b",
-		"@@ -1,3 +1,3 @@",
-		" a",
-		"-b",
-		"+x",
-		" c",
+func (b broken) Stream(ctx context.Context) gloo.Stream[[]byte] {
+	return gloo.Generate(ctx, func(_ context.Context, send func([]byte) bool, sendErr func(error)) {
+		send([]byte("x"))
+		sendErr(b.err)
 	})
 }
 
-func TestDiff_UnifiedDeletedTrailingLine(t *testing.T) {
-	lines, err := testable.TestLines(
-		command.Diff(input2("a"), command.DiffUnified),
-		"a\nb\n",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{
-		"--- a",
-		"+++ b",
-		"@@ -1,2 +1,1 @@",
-		" a",
-		"-b",
+// waiting is a source that waits until it stops. Then it closes stopped.
+type waiting struct{ stopped chan struct{} }
+
+func (w waiting) Stream(ctx context.Context) gloo.Stream[[]byte] {
+	return gloo.Generate(ctx, func(ctx context.Context, _ func([]byte) bool, _ func(error)) {
+		<-ctx.Done()
+		close(w.stopped)
 	})
 }
 
-func TestDiff_UnifiedAddedTrailingLine(t *testing.T) {
-	lines, err := testable.TestLines(
-		command.Diff(input2("a", "b"), command.DiffUnified),
-		"a\n",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{
-		"--- a",
-		"+++ b",
-		"@@ -1,1 +1,2 @@",
-		" a",
-		"+b",
-	})
-}
-
-func TestDiff_NoUnifiedMatchesDefault(t *testing.T) {
-	// The DiffNoUnified constant is the disabled form: it must behave like no flag.
-	lines, err := testable.TestLines(
-		command.Diff(input2("a", "x"), command.DiffNoUnified),
-		"a\nb\n",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"< b", "> x"})
-}
-
-func TestDiff_EmptyInputs(t *testing.T) {
-	lines, err := testable.TestLines(command.Diff(command.DiffInput{}), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{})
-}
-
-func TestDiff_NoSecondInput(t *testing.T) {
-	// With neither a DiffInput nor a second positional, input2 is empty: every
-	// input1 line differs and emits a `< ` row.
-	lines, err := testable.TestLines(
-		command.Diff(strings.NewReader("a\nb\n")),
-		"",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"< a", "< b"})
-}
-
-func TestDiff_PositionalFilesViaMemFs(t *testing.T) {
-	// Both inputs as File positionals, read through an injected filesystem.
-	fs := afero.NewMemMapFs()
-	if err := afero.WriteFile(fs, "a.txt", []byte("a\nb\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := afero.WriteFile(fs, "b.txt", []byte("a\nx\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	lines, err := testable.TestLines(
-		command.Diff(gloo.File("a.txt"), gloo.File("b.txt"), command.DiffFs{Fs: fs}),
-		"ignored upstream\n",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"< b", "> x"})
-}
-
-func TestDiff_ReaderPositionals(t *testing.T) {
-	// Both inputs as io.Reader positionals.
-	lines, err := testable.TestLines(
-		command.Diff(strings.NewReader("a\nb\n"), strings.NewReader("a\nx\n")),
-		"",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"< b", "> x"})
-}
-
-func TestDiff_FileNotFoundPropagates(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	_, err := testable.TestLines(
-		command.Diff(gloo.File("missing.txt"), command.DiffFs{Fs: fs}),
-		"",
-	)
-	if err == nil {
-		t.Fatal("expected an error opening a missing file, got nil")
+func TestDiff_ErrorOfAnInput(t *testing.T) {
+	wrong := errors.New("wrong")
+	for name, inputs := range map[string][2]gloo.Source[[]byte]{
+		"first":  {broken{wrong}, linesOf("a")},
+		"second": {linesOf("a"), broken{wrong}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got []error
+			for item := range gloo.From(t.Context(), inputs[0], command.Diff(inputs[1])).Chan() {
+				got = append(got, item.Error)
+			}
+			if len(got) != 1 || !errors.Is(got[0], wrong) {
+				t.Errorf("got %v, want one error", got)
+			}
+		})
 	}
 }
 
-func TestDiff_Input2FileNotFoundPropagates(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	if err := afero.WriteFile(fs, "a.txt", []byte("a\n"), 0o644); err != nil {
-		t.Fatal(err)
+func TestDiff_StopsTheSecondInput(t *testing.T) {
+	tests := []struct {
+		from gloo.Source[[]byte]
+		name string
+	}{
+		{name: "after an error of the first input", from: broken{errors.New("wrong")}},
+		{name: "when the consumer stops", from: linesOf("a")},
 	}
-	_, err := testable.TestLines(
-		command.Diff(gloo.File("a.txt"), gloo.File("missing.txt"), command.DiffFs{Fs: fs}),
-		"",
-	)
-	if err == nil {
-		t.Fatal("expected an error opening the missing second file, got nil")
-	}
-}
-
-func TestDiff_ScannerErrorPropagates(t *testing.T) {
-	// A reader that fails mid-scan must surface its error, not be swallowed.
-	_, err := testable.TestLines(
-		command.Diff(errReader{}),
-		"",
-	)
-	if !errors.Is(err, errBoom) {
-		t.Fatalf("got %v, want %v", err, errBoom)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			second := waiting{stopped: make(chan struct{})}
+			out := gloo.From(t.Context(), tt.from, command.Diff(second))
+			out.Discard()
+			select {
+			case <-second.stopped:
+			case <-time.After(10 * time.Second):
+				t.Error("the second input did not stop")
+			}
+		})
 	}
 }
 
-func TestDiff_DefaultFsResolves(t *testing.T) {
-	// With no DiffFs option, diff opens File positionals on the OS filesystem.
-	lines, err := testable.TestLines(
-		command.Diff(gloo.File("testdata/a.txt"), gloo.File("testdata/b.txt")),
-		"",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(lines) == 0 {
-		t.Fatal("expected output from on-disk testdata files")
+func TestDiff_StopsWithTheConsumer(t *testing.T) {
+	one := gloo.Pipe(command.Diff(linesOf("b")), patterns.Take[[]byte](1))
+	got, err := gloo.From(t.Context(), linesOf("a"), one).Collect()
+	if err != nil || len(got) != 1 || string(got[0]) != "1c1" {
+		t.Errorf("got %q, %v", got, err)
 	}
 }
-
-var errBoom = errors.New("boom")
-
-// errReader is an io.Reader that always fails, exercising the scanner error path.
-type errReader struct{}
-
-func (errReader) Read([]byte) (int, error) { return 0, errBoom }
